@@ -17,6 +17,7 @@ const WRITER_BUFFER: usize = 4096;
 
 impl Base64 {
     /// Encodes `input` into a new `String`.
+    #[inline]
     pub fn encode(&self, input: impl AsRef<[u8]>) -> String {
         let input = input.as_ref();
         let mut out = String::with_capacity(self.encoded_len(input.len()));

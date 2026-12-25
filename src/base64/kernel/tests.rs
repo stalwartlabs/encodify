@@ -16,6 +16,7 @@ use std::mem::MaybeUninit;
 
 type DecodeKernel = fn(&Tables, &[u8], &mut [MaybeUninit<u8>]) -> (usize, usize);
 type LinesKernel = fn(&Tables, LineShape, &[u8], &mut [MaybeUninit<u8>]) -> (usize, usize);
+type CountKernel = fn(&Tables, &[u8]) -> (usize, usize);
 type EncodeKernel = fn(&Tables, &[u8], &mut [MaybeUninit<u8>]) -> (usize, usize);
 type EncodeLinesKernel = fn(&Tables, Wrap, &[u8], &mut [MaybeUninit<u8>]) -> (usize, usize);
 
@@ -78,6 +79,25 @@ fn lines_kernels() -> Vec<(&'static str, LinesKernel)> {
                     .as_ref()
                     .map_or((0, 0), |nibbles| nibbles.decode_lines_avx2(shape, s, d))
             }));
+        }
+    }
+    kernels
+}
+
+fn count_kernels() -> Vec<(&'static str, CountKernel)> {
+    #[cfg_attr(not(encodify_simd), allow(unused_mut))]
+    let mut kernels: Vec<(&'static str, CountKernel)> = vec![("bytes", Tables::count_bytes)];
+    #[cfg(encodify_neon)]
+    kernels.push(("neon", Tables::count_symbols_neon));
+    #[cfg(encodify_x86)]
+    {
+        if std::is_x86_feature_detected!("ssse3") {
+            // SAFETY: SSSE3 was detected at runtime just above; the kernel only takes slices.
+            kernels.push(("ssse3", |t, s| unsafe { t.count_symbols_ssse3(s) }));
+        }
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 was detected at runtime just above; the kernel only takes slices.
+            kernels.push(("avx2", |t, s| unsafe { t.count_symbols_avx2(s) }));
         }
     }
     kernels
@@ -206,6 +226,61 @@ fn decode_kernels_stop_at_the_first_invalid_quad() {
                         run(input.len(), |dst| tables.decode_quads_scalar(&input, dst));
                     assert_eq!(bytes, expected[..written], "{name} {position} {bad}");
                 }
+            }
+        }
+    }
+}
+
+trait Counted {
+    fn check_counts(&self, tables: &Tables);
+}
+
+impl Counted for [u8] {
+    fn check_counts(&self, tables: &Tables) {
+        let is_symbol = |byte: u8| tables.decode[byte as usize] != alphabet::INVALID;
+        let symbols = |text: &[u8]| text.iter().filter(|&&byte| is_symbol(byte)).count();
+        let known = self
+            .iter()
+            .take_while(|&&byte| is_symbol(byte) || matches!(byte, b' ' | b'\t'..=b'\r'))
+            .count();
+        let expected = (known, symbols(&self[..known]));
+        assert!(
+            tables
+                .count_symbols(self)
+                .is_none_or(|counts| counts == expected)
+        );
+        for (name, kernel) in count_kernels() {
+            assert_eq!(kernel(tables, self), expected, "{name} {}", self.len());
+        }
+    }
+}
+
+#[test]
+fn count_kernels_agree_with_scalar() {
+    let mut rng = XorShift::new(24);
+    for tables in ALL_TABLES {
+        let mut input = [b'A'; 137];
+        for position in lengths(input.len()) {
+            for byte in 0..=u8::MAX {
+                input[position] = byte;
+                input.check_counts(tables);
+            }
+            input[position] = *rng.pick(b"\r\n \tA");
+        }
+        for len in [0, 1, 31, 40, 4031, 4032, 4033, 8127, 8128, 8129, 20_000] {
+            vec![b' '; len].check_counts(tables);
+            let mut text: Vec<u8> = (0..len)
+                .map(|_| match rng.below(8) {
+                    0 => *rng.pick(b" \t\r\n\x0b\x0c"),
+                    _ => *rng.pick(&tables.encode),
+                })
+                .collect();
+            text.check_counts(tables);
+            for stop in [70, 40, 20] {
+                if let Some(byte) = text.iter_mut().nth_back(stop) {
+                    *byte = b'=';
+                }
+                text.check_counts(tables);
             }
         }
     }

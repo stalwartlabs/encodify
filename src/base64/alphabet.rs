@@ -15,6 +15,7 @@ const IMAP_SYMBOLS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrst
 pub(crate) const FLAGS_BASE: u8 = b'+';
 pub(crate) const FLAGS_LEN: usize = 80;
 pub(crate) const FLAG_VALID: u8 = 0x80;
+pub(crate) const ROWS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0];
 #[cfg(not(encodify_simd))]
 pub(crate) const TRIPLE_BITS: u32 = 24;
 #[cfg(not(encodify_simd))]
@@ -29,6 +30,8 @@ pub(crate) struct Tables {
     pub(crate) nibbles: Option<Nibbles>,
     #[cfg_attr(not(encodify_x86), allow(dead_code))]
     pub(crate) offsets: [u8; 16],
+    #[cfg_attr(not(encodify_simd), allow(dead_code))]
+    pub(crate) columns: [u8; 16],
     #[cfg(not(encodify_simd))]
     pub(crate) pairs: [u16; 4096],
     #[cfg(not(encodify_simd))]
@@ -52,6 +55,7 @@ impl Tables {
             flags: Self::flags(&decode),
             nibbles,
             offsets: Self::offsets(symbols[0][62], symbols[0][63]),
+            columns: Self::columns(&decode),
             #[cfg(not(encodify_simd))]
             pairs: Self::pairs(symbols[0]),
             #[cfg(not(encodify_simd))]
@@ -110,6 +114,23 @@ impl Tables {
                 table[index] = value | FLAG_VALID;
             }
             index += 1;
+        }
+        table
+    }
+
+    #[inline(always)]
+    pub(crate) const fn is_space(byte: u8) -> bool {
+        matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c)
+    }
+
+    const fn columns(decode: &[u8; 256]) -> [u8; 16] {
+        let mut table = [0; 16];
+        let mut byte = 0;
+        while byte < 0x80 {
+            if decode[byte] != INVALID || Self::is_space(byte as u8) {
+                table[byte & 0x0f] |= ROWS[byte >> 4];
+            }
+            byte += 1;
         }
         table
     }

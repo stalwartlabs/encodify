@@ -7,12 +7,13 @@
 use super::{
     super::tables::{ESCAPE_WORDS, QpByte, WordClass},
     Kernel, LineMasks,
+    block::{BLOCK, BodyMasks, Room, Window},
 };
 use crate::hex::{EscapeTable, decode_pair};
 use std::mem::MaybeUninit;
 
 pub(crate) const WORD: usize = 8;
-const ESCAPE: usize = 3;
+pub(super) const ESCAPE: usize = 3;
 
 #[derive(Clone, Copy)]
 struct Word(u64);
@@ -278,6 +279,45 @@ impl Kernel for Swar {
     const GRANULE: usize = WORD;
     const LANE_BITS: u32 = u8::BITS;
     const LANE_FLAGS: u64 = Word::HIGHS;
+    const BLOCKS: bool = false;
+    const DENSE: u32 = 3;
+    const RUNS: bool = false;
+
+    #[inline(always)]
+    fn body_masks(block: &[u8; BLOCK]) -> BodyMasks {
+        let mask = |is: fn(u8) -> bool| {
+            block
+                .iter()
+                .rev()
+                .fold(0, |bits, &byte| (bits << 1) | u64::from(is(byte)))
+        };
+        BodyMasks {
+            equals: mask(|byte| byte == b'='),
+            cr: mask(|byte| byte == b'\r'),
+            lf: mask(|byte| byte == b'\n'),
+            blank: mask(QpByte::is_blank),
+            hex: mask(|byte| byte.is_ascii_hexdigit()),
+        }
+    }
+
+    #[inline(always)]
+    fn unescape(window: &Window, keep: u64, room: &mut Room) -> Option<usize> {
+        let kept = window
+            .windows(ESCAPE)
+            .take(BLOCK)
+            .enumerate()
+            .filter(|&(index, _)| keep >> index & 1 == 1);
+        let mut written = 0;
+        for ((_, bytes), slot) in kept.zip(room) {
+            slot.write(match *bytes {
+                [b'=', high, low] => decode_pair(high, low).unwrap_or(b'='),
+                [byte, ..] => byte,
+                [] => break,
+            });
+            written += 1;
+        }
+        Some(written)
+    }
 
     #[inline(always)]
     fn copy_text(src: &[u8], dst: &mut [MaybeUninit<u8>]) -> usize {

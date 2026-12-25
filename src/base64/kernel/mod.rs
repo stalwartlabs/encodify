@@ -33,6 +33,9 @@ pub(crate) struct LineShape {
 const MIN_LINE: usize = 16;
 const MAX_LINE: usize = 1024;
 const MIN_LINES_INPUT: usize = 512;
+const COUNT_BLOCK: usize = 64;
+const HALF_BLOCK: usize = COUNT_BLOCK / 2;
+const SHORT_RUN: usize = 8;
 
 impl LineShape {
     /// The line length and line break of `src` when its first two lines are
@@ -216,6 +219,17 @@ impl LineEnding {
     }
 }
 
+#[cfg(encodify_simd)]
+#[inline(always)]
+fn count_before_stop(len: usize, stops: u64, spaces: u64) -> (usize, usize) {
+    if stops == 0 {
+        return (len, len - spaces.count_ones() as usize);
+    }
+    let read = stops.trailing_zeros();
+    let spaces = spaces & (stops - 1) & !stops;
+    (read as usize, (read - spaces.count_ones()) as usize)
+}
+
 impl Tables {
     #[inline(always)]
     fn decode_quads_simd(&self, src: &[u8], dst: &mut [MaybeUninit<u8>]) -> Option<(usize, usize)> {
@@ -292,6 +306,55 @@ impl Tables {
             quad.iter()
                 .all(|&byte| self.decode[byte as usize] != INVALID)
         })
+    }
+
+    #[inline]
+    pub(crate) fn count_symbols(&self, src: &[u8]) -> Option<(usize, usize)> {
+        if src.len() < HALF_BLOCK {
+            return Some(self.count_bytes(src));
+        }
+        #[cfg(encodify_neon)]
+        {
+            Some(self.count_symbols_neon(src))
+        }
+        #[cfg(encodify_x86)]
+        {
+            if cfg!(not(encodify_no_avx2)) && std::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 was detected at runtime just above; the kernel
+                // takes a bounds-checked slice and has no other precondition.
+                Some(unsafe { self.count_symbols_avx2(src) })
+            } else if std::is_x86_feature_detected!("ssse3") {
+                // SAFETY: SSSE3 was detected at runtime just above; the kernel
+                // takes a bounds-checked slice and has no other precondition.
+                Some(unsafe { self.count_symbols_ssse3(src) })
+            } else {
+                None
+            }
+        }
+        #[cfg(not(encodify_simd))]
+        {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) fn count_short(&self, src: &[u8]) -> Option<(usize, usize)> {
+        let head = src.get(..SHORT_RUN)?;
+        let (read, symbols) = self.count_bytes(head);
+        (read < SHORT_RUN).then_some((read, symbols))
+    }
+
+    #[inline(always)]
+    fn count_bytes(&self, src: &[u8]) -> (usize, usize) {
+        let mut symbols = 0;
+        for (read, &byte) in src.iter().enumerate() {
+            if self.decode[byte as usize] != INVALID {
+                symbols += 1;
+            } else if !Self::is_space(byte) {
+                return (read, symbols);
+            }
+        }
+        (src.len(), symbols)
     }
 
     /// Encodes whole 3-byte groups from the start of `src` while they fit in

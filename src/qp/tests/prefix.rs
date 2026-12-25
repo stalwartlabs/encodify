@@ -88,6 +88,7 @@ impl Check for Counts {
     fn check<K: Kernel>(&self, kernel: &'static str) {
         for (index, input) in self.0.iter().enumerate() {
             let high = input.iter().filter(|&&byte| byte >= 0x80).count();
+            assert_eq!(K::high_bytes(input), high, "{kernel} {}", input.shown());
             for mode in [
                 Mode::Body,
                 Mode::Binary,

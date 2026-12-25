@@ -81,19 +81,29 @@ impl Base32 {
 
     #[inline]
     fn decode_to_vec(&self, input: &[u8]) -> Result<Vec<u8>, Error> {
-        let mut out = Vec::new();
-        self.decode_into_vec(input, &mut out)?;
+        let layout = Layout::new(input);
+        let mut out = Vec::with_capacity(layout.output);
+        self.decode_with(input, &layout, &mut out)?;
         Ok(out)
     }
 
     fn decode_into_vec(&self, input: &[u8], out: &mut Vec<u8>) -> Result<usize, Error> {
-        let layout = Layout::new(input);
+        self.decode_with(input, &Layout::new(input), out)
+    }
+
+    #[inline(always)]
+    fn decode_with(
+        &self,
+        input: &[u8],
+        layout: &Layout,
+        out: &mut Vec<u8>,
+    ) -> Result<usize, Error> {
         let mut result = Ok(());
         // SAFETY: `decode_into` returns how many leading bytes of `dst` it
         // wrote, and the error path returns 0.
         let written = unsafe {
             out.append_with(layout.output, |dst| {
-                match self.decode_into(input, &layout, dst) {
+                match self.decode_into(input, layout, dst) {
                     Ok(written) => written,
                     Err(err) => {
                         result = Err(err);

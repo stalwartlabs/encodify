@@ -7,6 +7,7 @@
 #![allow(unsafe_code)]
 
 use super::super::alphabet::{Nibbles, Tables};
+use crate::x86::load256;
 #[cfg(target_arch = "x86")]
 use core::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
@@ -366,8 +367,7 @@ impl Tables {
         // uninitialised scratch that the return value excludes.
         unsafe {
             while read + DECODE_STEP_WIDE <= src_len && written + DECODE_STORE_WIDE <= dst_len {
-                let Some(bytes) = lookup.decode(_mm256_loadu_si256(src_ptr.add(read).cast()))
-                else {
+                let Some(bytes) = lookup.decode(load256(src_ptr.add(read))) else {
                     break;
                 };
                 _mm_storeu_si128(dst_ptr.add(written).cast(), _mm256_castsi256_si128(bytes));

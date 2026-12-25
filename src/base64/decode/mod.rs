@@ -35,6 +35,7 @@ const PREFIX_GROWTH: usize = 8;
 
 impl Base64 {
     /// Decodes `input` into a new `Vec<u8>`.
+    #[inline]
     pub fn decode(&self, input: impl AsRef<[u8]>) -> Result<Vec<u8>, Error> {
         let input = input.as_ref();
         let mut out = Vec::with_capacity(self.decoded_len_estimate(input.len()));
@@ -105,6 +106,7 @@ impl Base64 {
         self.decode_prefix_into(input.as_ref(), out)
     }
 
+    #[cfg_attr(target_arch = "aarch64", inline)]
     fn decode_into_vec(&self, input: &[u8], out: &mut Vec<u8>) -> Result<usize, Error> {
         let mut result = Ok(());
         let max_len = self.decoded_len_estimate(input.len());
@@ -180,6 +182,33 @@ impl Base64 {
             return self.check_strict(input);
         }
         let tables = self.decode_tables();
+        let mut total = 0;
+        let mut offset = 0;
+        loop {
+            let rest = input.get(offset..).unwrap_or_default();
+            let short = if offset > 0 {
+                tables.count_short(rest)
+            } else {
+                None
+            };
+            let Some((read, symbols)) = short.or_else(|| tables.count_symbols(rest)) else {
+                return Self::count_decoded(tables, input);
+            };
+            total += symbols / 4 * 3 + (symbols % 4).saturating_sub(1);
+            offset += read;
+            match input.get(offset) {
+                None => return Ok(total),
+                Some(b'=') => {
+                    let rest = input.get(offset..).unwrap_or_default();
+                    offset += rest.iter().take_while(|&&byte| byte == b'=').count();
+                }
+                Some(&byte) => return Err(Error::unexpected(byte, offset)),
+            }
+        }
+    }
+
+    #[cfg_attr(encodify_simd, inline(never))]
+    fn count_decoded(tables: &Tables, input: &[u8]) -> Result<usize, Error> {
         let mut state = Lenient::default();
         let mut scratch = [MaybeUninit::uninit(); CHUNK_OUT];
         let mut total = 0;
@@ -285,7 +314,7 @@ impl Tables {
         let (tail, after) = rest.split_at_checked(symbols)?;
         if !after
             .iter()
-            .all(|&byte| byte == b'=' || Lenient::is_space(byte))
+            .all(|&byte| byte == b'=' || Tables::is_space(byte))
         {
             return None;
         }

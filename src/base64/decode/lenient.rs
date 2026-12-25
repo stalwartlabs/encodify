@@ -113,11 +113,6 @@ impl Lenient {
         }
     }
 
-    #[inline(always)]
-    pub(super) const fn is_space(byte: u8) -> bool {
-        matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c)
-    }
-
     pub(super) fn feed(
         &mut self,
         tables: &Tables,
@@ -184,7 +179,7 @@ impl Lenient {
                         };
                     }
                 }
-            } else if !self.folded && !Self::is_space(byte) {
+            } else if !self.folded && !Tables::is_space(byte) {
                 return Feed {
                     read,
                     written,

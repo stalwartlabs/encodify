@@ -14,10 +14,15 @@ use crate::{
     qp::{
         BINARY, BODY,
         decode::Body,
-        kernel::{Job, Kernel},
+        kernel::{
+            Job, Kernel,
+            block::{AHEAD, BLOCK, BodyPlan, Room, WINDOW, Window},
+            scalar::Swar,
+        },
     },
     test_rng::{XorShift, lengths, scaled},
 };
+use std::{array, mem::MaybeUninit};
 
 struct Samples(Vec<Vec<u8>>);
 
@@ -92,6 +97,147 @@ fn every_kernel_handles_block_boundaries() {
         }
     }
     Samples(samples).every_kernel();
+}
+
+const EDGE_PIECES: &[&[u8]] = &[
+    b"=20 \r\n",
+    b"=20 \n",
+    b"=20\r\n",
+    b" =20\r\n",
+    b"=20 =20 \t\r\n",
+    b"=09\t\n",
+    b"=0D\n",
+    b"=0D=0A \r\n",
+    b"=20 =\r\n",
+    b"=20 = \t\r\n",
+    b"=\r\n \r\n",
+    b"=\n\t\n",
+    b" \r \r\n",
+    b"=20\r \r\n",
+    b" \r\r\n",
+    b" \rx",
+    b"\r",
+    b"\r\n",
+    b" \t \n",
+    b"x \r\n",
+    b"x\t\n",
+    b"x= \r\n",
+    b"x= \r\n \r\n",
+    b"=3D3D",
+    b"=3D=\r\n",
+    b"==3D",
+    b"=3",
+    b"=4G",
+    b"=\r=",
+    b"= x",
+    b"",
+];
+
+#[test]
+fn every_kernel_decodes_special_bytes_at_every_block_offset() {
+    let fills: [&[u8]; 4] = [b"x", b" ", b"=E4=BD=A0", b"ab c=20"];
+    let mut samples = Vec::new();
+    for fill in fills {
+        for piece in EDGE_PIECES {
+            for at in lengths(2 * BLOCK + 1) {
+                let mut input: Vec<u8> = fill.iter().copied().cycle().take(at).collect();
+                input.extend_from_slice(piece);
+                input.extend(fill.iter().copied().cycle().take(WINDOW));
+                input.extend_from_slice(b"\r\n");
+                input.extend(fill.iter().copied().cycle().take(WINDOW));
+                samples.push(input);
+            }
+        }
+    }
+    Samples(samples).every_kernel();
+}
+
+#[test]
+fn every_kernel_decodes_long_bodies_like_the_reference() {
+    let mut rng = XorShift::new(0xb10c);
+    let samples = (0..scaled(1_500))
+        .map(|round| {
+            let len = 100 + rng.below(1_000);
+            let mut input = rng.qp_input(len);
+            for _ in 0..round % 5 {
+                let piece = *rng.pick(EDGE_PIECES);
+                let at = rng.below(input.len() + 1);
+                input.splice(at..at, piece.iter().copied());
+            }
+            input
+        })
+        .collect();
+    Samples(samples).every_kernel();
+}
+
+struct Blocks(Vec<Window>);
+
+impl Blocks {
+    fn unescape<K: Kernel>(window: &Window, keep: u64) -> Option<Vec<u8>> {
+        let mut room: Room = [MaybeUninit::new(0); WINDOW];
+        let kept = K::unescape(window, keep, &mut room)?;
+        // SAFETY: `room` starts out initialised and kernels only store decoded bytes into it.
+        let bytes = room.map(|byte| unsafe { byte.assume_init() });
+        bytes.get(..kept).map(<[u8]>::to_vec)
+    }
+
+    fn decode_run<K: Kernel>(window: &Window) -> (usize, Vec<u8>) {
+        let mut room: Room = [MaybeUninit::new(0); WINDOW];
+        let (read, written) = K::decode_run(window, &mut room);
+        // SAFETY: `room` starts out initialised and kernels only store decoded bytes into it.
+        let bytes = room.map(|byte| unsafe { byte.assume_init() });
+        (read, bytes[..written].to_vec())
+    }
+}
+
+impl Check for Blocks {
+    fn check<K: Kernel>(&self, kernel: &'static str) {
+        for window in &self.0 {
+            let context = || format!("{kernel} {}", window.shown());
+            let (block, after) = window.split_first_chunk::<BLOCK>().expect("a block");
+            let ahead = after.first_chunk::<AHEAD>().expect("after the block");
+            let masks = Swar::body_masks(block);
+            assert_eq!(K::body_masks(block), masks, "{}", context());
+            let plan = BodyPlan::new(masks, *ahead);
+            let stops = K::body_stops(window.first_chunk().expect("a block"));
+            assert_eq!(stops, plan.stops, "{}", context());
+            let (read, run) = Self::decode_run::<K>(window);
+            let (_, expected) = Self::decode_run::<Swar>(window);
+            assert_eq!(read, 3 * run.len(), "{}", context());
+            assert!(expected.starts_with(&run), "{}", context());
+            if K::RUNS && expected.len() >= 4 {
+                assert!(run.len() >= expected.len().min(32), "{}", context());
+            }
+            let malformed = plan.irregular | plan.dropped().0;
+            for keep in [u64::MAX, u64::MAX << 7, plan.stops, !plan.stops, 0] {
+                let keep = keep & !malformed;
+                if let Some(actual) = Self::unescape::<K>(window, keep) {
+                    let expected = Self::unescape::<Swar>(window, keep);
+                    assert_eq!(Some(actual), expected, "{keep:#x} {}", context());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn block_kernels_agree_with_scalar() {
+    let mut rng = XorShift::new(0x51de);
+    let mut windows: Vec<Window> = (0..=u8::MAX)
+        .map(|first| array::from_fn(|index| first.wrapping_add(index as u8)))
+        .collect();
+    for spoiled in 0..WINDOW {
+        for byte in 0..=u8::MAX {
+            let mut window: Window = array::from_fn(|index| b"=e4=BD=a0"[index % 9]);
+            window[spoiled] = byte;
+            windows.push(window);
+        }
+    }
+    windows.extend((0..scaled(6_000)).map(|_| {
+        let input = rng.qp_input(WINDOW);
+        *input.first_chunk().expect("a window")
+    }));
+    Blocks(windows).every_kernel();
 }
 
 #[test]

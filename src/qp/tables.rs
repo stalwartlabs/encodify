@@ -86,6 +86,47 @@ pub(crate) struct WordClass {
     pub(crate) high: [u8; 16],
 }
 
+#[cfg_attr(not(encodify_simd), allow(dead_code))]
+pub(crate) struct BodyClass;
+
+#[cfg_attr(not(encodify_simd), allow(dead_code))]
+impl BodyClass {
+    pub(crate) const EQUALS: u8 = 1 << 7;
+    pub(crate) const HEX: u8 = Self::DIGIT | Self::LETTER;
+    pub(crate) const BLANK: u8 = Self::SPACE | Self::TAB;
+    pub(crate) const LF: u8 = 1 << 1;
+    pub(crate) const CR: u8 = 1;
+    const DIGIT: u8 = 1 << 6;
+    const LETTER: u8 = 1 << 5;
+    const SPACE: u8 = 1 << 4;
+    const TAB: u8 = 1 << 3;
+
+    pub(crate) const TABLES: WordClass = {
+        let mut low = [0; 16];
+        let mut digit = 0;
+        while digit < 10 {
+            low[digit] = Self::DIGIT;
+            digit += 1;
+        }
+        let mut letter = 1;
+        while letter < 7 {
+            low[letter] |= Self::LETTER;
+            letter += 1;
+        }
+        low[0x0] |= Self::SPACE;
+        low[0x9] |= Self::TAB;
+        low[0xa] = Self::LF;
+        low[0xd] = Self::EQUALS | Self::CR;
+        let mut high = [0; 16];
+        high[0x0] = Self::TAB | Self::LF | Self::CR;
+        high[0x2] = Self::SPACE;
+        high[0x3] = Self::EQUALS | Self::DIGIT;
+        high[0x4] = Self::LETTER;
+        high[0x6] = Self::LETTER;
+        WordClass { low, high }
+    };
+}
+
 const LINE: EscapeTable = Mode::Body.escapes();
 const Q_TEXT: EscapeTable = Mode::QText.escapes();
 const Q_PHRASE: EscapeTable = Mode::QPhrase.escapes();

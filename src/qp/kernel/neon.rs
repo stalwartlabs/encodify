@@ -7,7 +7,10 @@
 #![allow(unsafe_code)]
 
 use super::{
-    super::tables::WordClass, Kernel, LineMasks, PLAIN_PROLOGUE, TEXT_PROLOGUE, scalar::Swar,
+    super::tables::{BodyClass, WordClass},
+    Kernel, LineMasks, PLAIN_PROLOGUE, TEXT_PROLOGUE,
+    block::{BodyMasks, COMPACT, Room, Window, kept_ends},
+    scalar::{ESCAPE, Swar},
 };
 use crate::hex::{BLOCK_ROOM, EscapeTable, SPARSE_ESCAPES, SPARSE_LEN};
 use core::arch::aarch64::*;
@@ -54,6 +57,39 @@ impl Neon {
             vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(
                 doubled,
             ))))
+        }
+    }
+
+    /// The value of every lane of `chunk` that holds a hexadecimal digit.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must support NEON; builds with `encodify_neon` guarantee it.
+    #[inline(always)]
+    unsafe fn digits(chunk: uint8x16_t) -> uint8x16_t {
+        // SAFETY: register-only NEON intrinsics; NEON is enabled at compile time (`encodify_neon`).
+        unsafe {
+            vmlaq_u8(
+                vandq_u8(chunk, vdupq_n_u8(0x0f)),
+                vshrq_n_u8::<6>(chunk),
+                vdupq_n_u8(9),
+            )
+        }
+    }
+
+    /// Marks the lanes of `chunk` holding a hexadecimal digit.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must support NEON; builds with `encodify_neon` guarantee it.
+    #[inline(always)]
+    unsafe fn is_digit(chunk: uint8x16_t) -> uint8x16_t {
+        // SAFETY: register-only NEON intrinsics; NEON is enabled at compile time (`encodify_neon`).
+        unsafe {
+            let decimal = vcltq_u8(vsubq_u8(chunk, vdupq_n_u8(b'0')), vdupq_n_u8(10));
+            let lower = vorrq_u8(chunk, vdupq_n_u8(0x20));
+            let letter = vcltq_u8(vsubq_u8(lower, vdupq_n_u8(b'a')), vdupq_n_u8(6));
+            vorrq_u8(decimal, letter)
         }
     }
 
@@ -198,6 +234,7 @@ impl Neon {
     }
 }
 
+const LANE_BITS: u64 = 0x8040_2010_0804_0201;
 const LANE_ONES: u64 = 0x1111_1111_1111_1111;
 const GRANULE: usize = 4 * BLOCK;
 const IOTA: [u8; BLOCK] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
@@ -206,6 +243,132 @@ impl Kernel for Neon {
     const GRANULE: usize = GRANULE;
     const LANE_BITS: u32 = 1;
     const LANE_FLAGS: u64 = u64::MAX;
+    const BLOCKS: bool = true;
+    const DENSE: u32 = 3;
+    const RUNS: bool = true;
+
+    #[inline(always)]
+    fn body_masks(block: &[u8; GRANULE]) -> BodyMasks {
+        // SAFETY: the four loads cover exactly the 64 bytes of `block`, the tables are 16 bytes
+        // each. NEON is enabled at compile time (`encodify_neon`).
+        unsafe {
+            let (low, high) = Self::class_tables(&BodyClass::TABLES);
+            let bits = vreinterpretq_u8_u64(vdupq_n_u64(LANE_BITS));
+            let classes = [0, 1, 2, 3].map(|index| {
+                let chunk = vld1q_u8(block.as_ptr().add(index * BLOCK));
+                vandq_u8(
+                    vqtbl1q_u8(low, vandq_u8(chunk, vdupq_n_u8(0x0f))),
+                    vqtbl1q_u8(high, vshrq_n_u8::<4>(chunk)),
+                )
+            });
+            let quarters = |class: u8| {
+                let [first, second, third, fourth] =
+                    classes.map(|lanes| vandq_u8(vtstq_u8(lanes, vdupq_n_u8(class)), bits));
+                vpaddq_u8(vpaddq_u8(first, second), vpaddq_u8(third, fourth))
+            };
+            let pair = |first: u8, second: u8| {
+                let masks = vreinterpretq_u64_u8(vpaddq_u8(quarters(first), quarters(second)));
+                (vgetq_lane_u64::<0>(masks), vgetq_lane_u64::<1>(masks))
+            };
+            let (equals, hex) = pair(BodyClass::EQUALS, BodyClass::HEX);
+            let (cr, lf) = pair(BodyClass::CR, BodyClass::LF);
+            let (blank, _) = pair(BodyClass::BLANK, BodyClass::BLANK);
+            BodyMasks {
+                equals,
+                cr,
+                lf,
+                blank,
+                hex,
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn body_stops(bytes: &[u8; GRANULE + 1]) -> u64 {
+        // SAFETY: the loads at `index * BLOCK` and one byte later end by byte 65 of `bytes`. NEON
+        // is enabled at compile time (`encodify_neon`).
+        unsafe {
+            let stops = [0, 1, 2, 3].map(|index| {
+                let at = bytes.as_ptr().add(index * BLOCK);
+                let (chunk, next) = (vld1q_u8(at), vld1q_u8(at.add(1)));
+                let is = |chunk, byte: u8| vceqq_u8(chunk, vdupq_n_u8(byte));
+                let lf_next = is(next, b'\n');
+                let blank = vorrq_u8(is(chunk, b' '), is(chunk, b'\t'));
+                let trailing = vandq_u8(blank, vorrq_u8(lf_next, is(next, b'\r')));
+                let bare = vbicq_u8(is(chunk, b'\r'), lf_next);
+                vorrq_u8(is(chunk, b'='), vorrq_u8(bare, trailing))
+            });
+            let bits = vreinterpretq_u8_u64(vdupq_n_u64(LANE_BITS));
+            let [first, second, third, fourth] = stops.map(|lanes| vandq_u8(lanes, bits));
+            let quarters = vpaddq_u8(vpaddq_u8(first, second), vpaddq_u8(third, fourth));
+            vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpaddq_u8(quarters, quarters)))
+        }
+    }
+
+    #[inline(always)]
+    fn unescape(window: &Window, keep: u64, room: &mut Room) -> Option<usize> {
+        let mut block = [0u8; GRANULE];
+        let ends = kept_ends(keep);
+        // SAFETY: the loads from `window` end at byte 64 + 16 of its 128. Each group of 8 bytes is
+        // stored after the at most 8 * `group` ones before it, so the last store ends by byte 64
+        // of `room`. NEON is enabled at compile time (`encodify_neon`).
+        unsafe {
+            let mut chunk = vld1q_u8(window.as_ptr());
+            let mut digits = Self::digits(chunk);
+            for index in 0..GRANULE / BLOCK {
+                let next = vld1q_u8(window.as_ptr().add((index + 1) * BLOCK));
+                let next_digits = Self::digits(next);
+                let value = vsliq_n_u8::<4>(
+                    vextq_u8::<2>(digits, next_digits),
+                    vextq_u8::<1>(digits, next_digits),
+                );
+                let text = vbslq_u8(vceqq_u8(chunk, vdupq_n_u8(b'=')), value, chunk);
+                vst1q_u8(block.as_mut_ptr().add(index * BLOCK), text);
+                (chunk, digits) = (next, next_digits);
+            }
+            for (group, (bytes, bits)) in block
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .zip(keep.to_le_bytes())
+                .enumerate()
+            {
+                let start = ((ends << 8) >> (8 * group)) as u8;
+                let shuffle = vld1_u8(COMPACT[bits as usize].as_ptr());
+                vst1_u8(
+                    room.as_mut_ptr().add(start as usize).cast(),
+                    vtbl1_u8(vld1_u8(bytes.as_ptr()), shuffle),
+                );
+            }
+        }
+        Some((ends >> 56) as usize)
+    }
+
+    #[inline(always)]
+    fn decode_run(window: &Window, room: &mut Room) -> (usize, usize) {
+        let [b'=', _, _, b'=', _, _, b'=', _, _, b'=', ..] = window else {
+            return (0, 0);
+        };
+        let (escapes, _) = window.as_chunks::<{ ESCAPE * BLOCK }>();
+        let (slots, _) = room.as_chunks_mut::<BLOCK>();
+        let mut written = 0;
+        for (escapes, slot) in escapes.iter().zip(slots) {
+            // SAFETY: the load reads the 48 bytes of `escapes`, the store fills the 16 of `slot`.
+            // NEON is enabled at compile time (`encodify_neon`).
+            let valid = unsafe {
+                let uint8x16x3_t(equals, high, low) = vld3q_u8(escapes.as_ptr());
+                let value = vsliq_n_u8::<4>(Self::digits(low), Self::digits(high));
+                vst1q_u8(slot.as_mut_ptr().cast(), value);
+                let digits = vandq_u8(Self::is_digit(high), Self::is_digit(low));
+                Self::lanes(vandq_u8(vceqq_u8(equals, vdupq_n_u8(b'=')), digits))
+            };
+            written += valid.trailing_ones() as usize / 4;
+            if valid != u64::MAX {
+                break;
+            }
+        }
+        (ESCAPE * written, written)
+    }
 
     #[inline(always)]
     fn copy_text(src: &[u8], dst: &mut [MaybeUninit<u8>]) -> usize {

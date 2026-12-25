@@ -9,10 +9,11 @@
 use super::{
     super::{
         Wrap,
-        alphabet::{Nibbles, Tables},
+        alphabet::{Nibbles, ROWS, Tables},
     },
-    LineShape,
+    COUNT_BLOCK, HALF_BLOCK, LineShape, count_before_stop,
 };
+use crate::x86::load256;
 #[cfg(target_arch = "x86")]
 use core::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
@@ -263,7 +264,7 @@ impl Avx2Decoder {
         // SAFETY: callers pass `src` readable for 32 bytes and `dst` writable for
         // the 24 stored here (16 + 8, unaligned); AVX2 is enabled on this fn.
         unsafe {
-            let (bytes, bad) = self.decode(_mm256_loadu_si256(src.cast()));
+            let (bytes, bad) = self.decode(load256(src));
             let bytes = _mm256_permutevar8x32_epi32(bytes, self.compact);
             _mm_storeu_si128(dst.cast(), _mm256_castsi256_si128(bytes));
             _mm_storel_epi64(dst.add(16).cast(), _mm256_extracti128_si256::<1>(bytes));
@@ -283,7 +284,7 @@ impl Avx2Decoder {
         // SAFETY: callers pass `src` readable for 32 bytes and `dst` writable for
         // 28 (24 decoded plus `STORE_SLACK`); AVX2 is enabled on this fn.
         unsafe {
-            let (bytes, bad) = self.decode(_mm256_loadu_si256(src.cast()));
+            let (bytes, bad) = self.decode(load256(src));
             _mm_storeu_si128(dst.cast(), _mm256_castsi256_si128(bytes));
             _mm_storeu_si128(dst.add(12).cast(), _mm256_extracti128_si256::<1>(bytes));
             bad
@@ -304,7 +305,7 @@ impl Avx2Decoder {
         while at < end {
             // SAFETY: callers pass `start..end` as whole 32-byte blocks inside the
             // readable input, so `at + 32 <= end`; AVX2 is enabled on this fn.
-            let (_, bad) = self.decode(unsafe { _mm256_loadu_si256(src.add(at).cast()) });
+            let (_, bad) = self.decode(unsafe { load256(src.add(at)) });
             let valid = Self::valid(bad);
             if valid.0 != Self::VALID {
                 return valid.stop(at);
@@ -679,6 +680,185 @@ impl Nibbles {
 }
 
 impl Tables {
+    #[target_feature(enable = "ssse3")]
+    pub(super) fn count_symbols_ssse3(&self, src: &[u8]) -> (usize, usize) {
+        const LANES: usize = 16;
+        const GROUP: usize = u8::MAX as usize / (COUNT_BLOCK / LANES);
+        let columns = self.columns.lanes();
+        let rows = ROWS.lanes();
+        let nibble = _mm_set1_epi8(0x0f);
+        let past_space = _mm_set1_epi8(b' ' as i8 + 1);
+        let zero = _mm_setzero_si128();
+        let mut read = 0;
+        let mut symbols = 0;
+        for group in src.as_chunks::<COUNT_BLOCK>().0.chunks(GROUP) {
+            let mut spaces = zero;
+            let mut blocks = 0;
+            for block in group {
+                let mut known = _mm_set1_epi8(-1);
+                let mut found = spaces;
+                for chunk in block.as_chunks::<LANES>().0 {
+                    // SAFETY: `chunk` is exactly the bytes loaded, unaligned; SSSE3 is enabled on
+                    // this fn.
+                    let chars = unsafe { _mm_loadu_si128(chunk.as_ptr().cast()) };
+                    let row = _mm_and_si128(_mm_srli_epi16::<4>(chars), nibble);
+                    let class = _mm_and_si128(
+                        _mm_shuffle_epi8(columns, chars),
+                        _mm_shuffle_epi8(rows, row),
+                    );
+                    known = _mm_min_epu8(known, class);
+                    found = _mm_sub_epi8(found, _mm_cmpgt_epi8(past_space, chars));
+                }
+                if _mm_movemask_epi8(_mm_cmpeq_epi8(known, zero)) != 0 {
+                    break;
+                }
+                spaces = found;
+                blocks += 1;
+            }
+            read += blocks * COUNT_BLOCK;
+            let mut sums = [0u64; LANES / 8];
+            // SAFETY: `sums` is exactly the bytes stored, unaligned.
+            unsafe { _mm_storeu_si128(sums.as_mut_ptr().cast(), _mm_sad_epu8(spaces, zero)) };
+            symbols += blocks * COUNT_BLOCK - sums.iter().sum::<u64>() as usize;
+            if blocks < group.len() {
+                break;
+            }
+        }
+        let rest = src.get(read..).unwrap_or_default();
+        let rest = rest.get(..COUNT_BLOCK).unwrap_or(rest);
+        if rest.is_empty() {
+            return (read, symbols);
+        }
+        let (stops, spaces) = match (rest.first_chunk(), rest.last_chunk()) {
+            (Some(first), Some(last)) => {
+                let shift = rest.len() - HALF_BLOCK;
+                let (stops, spaces) = self.count_masks_ssse3(first);
+                let (last_stops, last_spaces) = self.count_masks_ssse3(last);
+                (stops | last_stops << shift, spaces | last_spaces << shift)
+            }
+            _ => {
+                let Some(last) = src.last_chunk() else {
+                    let (known, found) = self.count_bytes(rest);
+                    return (read + known, symbols + found);
+                };
+                let shift = HALF_BLOCK - rest.len();
+                let (stops, spaces) = self.count_masks_ssse3(last);
+                (stops >> shift, spaces >> shift)
+            }
+        };
+        let (known, found) = count_before_stop(rest.len(), stops, spaces);
+        (read + known, symbols + found)
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    fn count_masks_ssse3(&self, half: &[u8; HALF_BLOCK]) -> (u64, u64) {
+        let mut stops = 0;
+        let mut spaces = 0;
+        for chunk in half.as_chunks::<16>().0.iter().rev() {
+            // SAFETY: `chunk` is exactly the bytes loaded, unaligned; SSSE3 is enabled on this fn.
+            let chars = unsafe { _mm_loadu_si128(chunk.as_ptr().cast()) };
+            let row = _mm_and_si128(_mm_srli_epi16::<4>(chars), _mm_set1_epi8(0x0f));
+            let class = _mm_and_si128(
+                _mm_shuffle_epi8(self.columns.lanes(), chars),
+                _mm_shuffle_epi8(ROWS.lanes(), row),
+            );
+            let stop = _mm_cmpeq_epi8(class, _mm_setzero_si128());
+            let space = _mm_cmpgt_epi8(_mm_set1_epi8(b' ' as i8 + 1), chars);
+            stops = stops << 16 | u64::from(_mm_movemask_epi8(stop) as u16);
+            spaces = spaces << 16 | u64::from(_mm_movemask_epi8(space) as u16);
+        }
+        (stops, spaces)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) fn count_symbols_avx2(&self, src: &[u8]) -> (usize, usize) {
+        const LANES: usize = 32;
+        const GROUP: usize = u8::MAX as usize / (COUNT_BLOCK / LANES);
+        let columns = _mm256_broadcastsi128_si256(self.columns.lanes());
+        let rows = _mm256_broadcastsi128_si256(ROWS.lanes());
+        let nibble = _mm256_set1_epi8(0x0f);
+        let past_space = _mm256_set1_epi8(b' ' as i8 + 1);
+        let zero = _mm256_setzero_si256();
+        let mut read = 0;
+        let mut symbols = 0;
+        for group in src.as_chunks::<COUNT_BLOCK>().0.chunks(GROUP) {
+            let mut spaces = zero;
+            let mut blocks = 0;
+            for block in group {
+                let mut known = _mm256_set1_epi8(-1);
+                let mut found = spaces;
+                for chunk in block.as_chunks::<LANES>().0 {
+                    // SAFETY: `chunk` is exactly the bytes loaded, unaligned; AVX2 is enabled on
+                    // this fn.
+                    let chars = unsafe { load256(chunk.as_ptr()) };
+                    let row = _mm256_and_si256(_mm256_srli_epi16::<4>(chars), nibble);
+                    let class = _mm256_and_si256(
+                        _mm256_shuffle_epi8(columns, chars),
+                        _mm256_shuffle_epi8(rows, row),
+                    );
+                    known = _mm256_min_epu8(known, class);
+                    found = _mm256_sub_epi8(found, _mm256_cmpgt_epi8(past_space, chars));
+                }
+                if _mm256_movemask_epi8(_mm256_cmpeq_epi8(known, zero)) != 0 {
+                    break;
+                }
+                spaces = found;
+                blocks += 1;
+            }
+            read += blocks * COUNT_BLOCK;
+            let mut sums = [0u64; LANES / 8];
+            // SAFETY: `sums` is exactly the bytes stored, unaligned.
+            unsafe { _mm256_storeu_si256(sums.as_mut_ptr().cast(), _mm256_sad_epu8(spaces, zero)) };
+            symbols += blocks * COUNT_BLOCK - sums.iter().sum::<u64>() as usize;
+            if blocks < group.len() {
+                break;
+            }
+        }
+        let rest = src.get(read..).unwrap_or_default();
+        let rest = rest.get(..COUNT_BLOCK).unwrap_or(rest);
+        if rest.is_empty() {
+            return (read, symbols);
+        }
+        let (stops, spaces) = match (rest.first_chunk(), rest.last_chunk()) {
+            (Some(first), Some(last)) => {
+                let shift = rest.len() - HALF_BLOCK;
+                let (stops, spaces) = self.count_masks_avx2(first);
+                let (last_stops, last_spaces) = self.count_masks_avx2(last);
+                (stops | last_stops << shift, spaces | last_spaces << shift)
+            }
+            _ => {
+                let Some(last) = src.last_chunk() else {
+                    let (known, found) = self.count_bytes(rest);
+                    return (read + known, symbols + found);
+                };
+                let shift = HALF_BLOCK - rest.len();
+                let (stops, spaces) = self.count_masks_avx2(last);
+                (stops >> shift, spaces >> shift)
+            }
+        };
+        let (known, found) = count_before_stop(rest.len(), stops, spaces);
+        (read + known, symbols + found)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn count_masks_avx2(&self, half: &[u8; HALF_BLOCK]) -> (u64, u64) {
+        // SAFETY: `half` is exactly the bytes loaded, unaligned; AVX2 is enabled on this fn.
+        let chars = unsafe { load256(half.as_ptr()) };
+        let row = _mm256_and_si256(_mm256_srli_epi16::<4>(chars), _mm256_set1_epi8(0x0f));
+        let class = _mm256_and_si256(
+            _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(self.columns.lanes()), chars),
+            _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(ROWS.lanes()), row),
+        );
+        let stop = _mm256_cmpeq_epi8(class, _mm256_setzero_si256());
+        let space = _mm256_cmpgt_epi8(_mm256_set1_epi8(b' ' as i8 + 1), chars);
+        (
+            u64::from(_mm256_movemask_epi8(stop) as u32),
+            u64::from(_mm256_movemask_epi8(space) as u32),
+        )
+    }
+
     /// Encodes the whole 3-byte groups of `src` that fit in `dst`, returning `(read, written)`.
     ///
     /// # Safety
@@ -761,15 +941,14 @@ impl Tables {
             if bytes >= LOAD {
                 let steady = tail.with_spread(&SPREAD_AFTER_LEAD, &SPREAD_LANE);
                 let first = _mm256_permutevar8x32_epi32(
-                    _mm256_loadu_si256(src.cast()),
+                    load256(src),
                     _mm256_setr_epi32(0, 0, 1, 2, 3, 4, 5, 6),
                 );
                 _mm256_storeu_si256(dst.cast(), steady.encode(first));
                 read = ROUND;
                 while read + ENCODE_UNROLL * ROUND + LEAD <= bytes {
-                    let chunks: [__m256i; ENCODE_UNROLL] = array::from_fn(|round| {
-                        _mm256_loadu_si256(src.add(read + round * ROUND - LEAD).cast())
-                    });
+                    let chunks: [__m256i; ENCODE_UNROLL] =
+                        array::from_fn(|round| load256(src.add(read + round * ROUND - LEAD)));
                     for (round, chunk) in chunks.into_iter().enumerate() {
                         let out = dst.add((read + round * ROUND) / 3 * 4);
                         _mm256_storeu_si256(out.cast(), steady.encode(chunk));
@@ -777,7 +956,7 @@ impl Tables {
                     read += ENCODE_UNROLL * ROUND;
                 }
                 while read + ROUND + LEAD <= bytes {
-                    let chunk = _mm256_loadu_si256(src.add(read - LEAD).cast());
+                    let chunk = load256(src.add(read - LEAD));
                     _mm256_storeu_si256(dst.add(read / 3 * 4).cast(), steady.encode(chunk));
                     read += ROUND;
                 }

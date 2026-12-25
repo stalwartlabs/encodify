@@ -332,8 +332,8 @@ fn lenient_decoding_follows_the_reference_rules() {
             ),
         }
         assert_eq!(
-            LENIENT.decoded_len(&text).ok(),
-            expected.as_ref().ok().map(Vec::len)
+            LENIENT.decoded_len(&text),
+            actual.as_ref().map(Vec::len).map_err(|&err| err)
         );
         let mut in_place = text.clone();
         assert_eq!(

@@ -56,13 +56,18 @@ impl Base32 {
 
     #[inline]
     fn encode_to_string(&self, input: &[u8]) -> String {
-        let mut out = String::with_capacity(self.encoded_len(input.len()));
-        self.encode_into_buffer(input, &mut out);
+        let len = self.encoded_len(input.len());
+        let mut out = String::with_capacity(len);
+        self.encode_exact(input, len, &mut out);
         out
     }
 
     fn encode_into_buffer(&self, input: &[u8], out: &mut impl Buffer) -> usize {
-        let len = self.encoded_len(input.len());
+        self.encode_exact(input, self.encoded_len(input.len()), out)
+    }
+
+    #[inline(always)]
+    fn encode_exact(&self, input: &[u8], len: usize, out: &mut impl Buffer) -> usize {
         // SAFETY: `encode_into` returns how many leading bytes it wrote, and
         // writes only alphabet symbols and `=`, which are ASCII.
         unsafe { out.append_ascii(len, |dst| self.encode_into(input, dst)) }

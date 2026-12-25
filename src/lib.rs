@@ -15,6 +15,8 @@ pub mod pem;
 pub mod qp;
 pub mod rfc2047;
 pub mod utf7;
+#[cfg(encodify_x86)]
+mod x86;
 
 pub use buffer::Buffer;
 pub use error::Error;

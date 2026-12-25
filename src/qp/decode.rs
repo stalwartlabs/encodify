@@ -8,7 +8,11 @@
 
 use super::{
     Mode, QuotedPrintable,
-    kernel::{Job, Kernel, scalar::Swar},
+    kernel::{
+        Job, Kernel,
+        block::{BLOCK, BodyPlan, Room, WINDOW, Window},
+        scalar::Swar,
+    },
     output::Output,
     tables::QpByte,
 };
@@ -21,6 +25,8 @@ use memchr::{memchr, memchr3};
 use std::{borrow::Cow, mem::MaybeUninit};
 
 pub(super) const SLACK: usize = 64;
+
+const IRREGULAR_PAUSE: u32 = 8;
 
 impl QuotedPrintable {
     /// Decodes `input`, borrowing it when there is nothing to rewrite: no `=`
@@ -164,14 +170,10 @@ impl QuotedPrintable {
         }
     }
 
+    #[inline]
     fn decode_into(&self, input: &[u8], dst: &mut [MaybeUninit<u8>]) -> Result<usize, Error> {
         match self.mode {
-            Mode::Body | Mode::Binary => Body {
-                input,
-                dst,
-                strict: self.strict,
-            }
-            .dispatch(),
+            Mode::Body | Mode::Binary => self.decode_body(input, dst),
             Mode::QText | Mode::QPhrase => QPayload {
                 input,
                 dst,
@@ -181,6 +183,15 @@ impl QuotedPrintable {
             .map(|(_, written)| written),
             Mode::Dkim => DkimValue { value: input, dst }.decode(),
         }
+    }
+
+    fn decode_body(&self, input: &[u8], dst: &mut [MaybeUninit<u8>]) -> Result<usize, Error> {
+        Body {
+            input,
+            dst,
+            strict: self.strict,
+        }
+        .dispatch()
     }
 
     fn decode_word_into(
@@ -268,15 +279,202 @@ pub(super) struct Body<'x> {
     pub(super) strict: bool,
 }
 
+#[derive(Default)]
+struct Progress {
+    read: usize,
+    written: usize,
+    blanks: usize,
+}
+
+impl Body<'_> {
+    #[inline(always)]
+    fn blocks<K: Kernel>(
+        input: &[u8],
+        dst: &mut [MaybeUninit<u8>],
+        strict: bool,
+    ) -> Result<Progress, Error> {
+        let mut read = 0;
+        let mut written = 0;
+        let mut raw = 0;
+        let mut carried = 0;
+        let mut dense = false;
+        let mut pause = 0u32;
+        'blocks: while let Some(window) = input.get(read..).and_then(<[u8]>::first_chunk::<WINDOW>)
+            && let Some(room) = dst
+                .get_mut(written..)
+                .and_then(<[_]>::first_chunk_mut::<WINDOW>)
+            && let Some(bytes) = window.first_chunk::<{ BLOCK + 1 }>()
+        {
+            let &[ref block @ .., next] = bytes;
+            if K::RUNS && block[0] == b'=' && carried == 0 {
+                let (more_read, more_written) = match block {
+                    [b'=', b'\r', b'\n', ..] => (3, 0),
+                    _ => K::decode_run(window, room),
+                };
+                if more_read > 0 {
+                    read += more_read;
+                    written += more_written;
+                    raw = read;
+                    continue;
+                }
+            }
+            let mut stops = 0;
+            if !dense {
+                stops = K::body_stops(bytes);
+                if stops | carried == 0 {
+                    room.put(0, *block);
+                    read += BLOCK;
+                    written += BLOCK;
+                    continue;
+                }
+            }
+            if dense || (pause == 0 && stops.count_ones() >= K::DENSE) {
+                let plan = BodyPlan::new(K::body_masks(block), [next, window[BLOCK + 1]]);
+                stops = plan.stops;
+                dense = stops.count_ones() >= K::DENSE;
+                if plan.irregular == 0 {
+                    let (dropped, carry) = plan.dropped();
+                    let dropped = dropped | carried;
+                    if let Some(kept) = K::unescape(window, !dropped, room) {
+                        if dropped != 0 {
+                            raw = read + BLOCK - dropped.leading_zeros() as usize;
+                        }
+                        read += BLOCK;
+                        written += kept;
+                        carried = carry;
+                        continue;
+                    }
+                } else {
+                    dense = false;
+                    pause = IRREGULAR_PAUSE;
+                }
+            } else {
+                pause = pause.saturating_sub(1);
+            }
+            let mut from = carried.count_ones() as usize;
+            if from > 0 {
+                raw = read + from;
+                carried = 0;
+            }
+            let mut out = 0;
+            while from < BLOCK {
+                let at = stops.trailing_zeros() as usize;
+                Self::copy_segment(window, from, room, out);
+                out += at - from;
+                from = at;
+                match window.get(at..).unwrap_or_default() {
+                    [b'=', b'\r', b'\n', ..] if at < BLOCK => {
+                        from += 3;
+                        raw = read + from;
+                    }
+                    [b'=', high, low, ..] if at < BLOCK => {
+                        if let Some(byte) = decode_pair(*high, *low) {
+                            room.put(out, [byte]);
+                            out += 1;
+                            from += 3;
+                            if !K::COMPACTS {
+                                let (more_read, more_written) = K::decode_escapes(
+                                    window.get(from..).unwrap_or_default(),
+                                    room.get_mut(out..).unwrap_or_default(),
+                                );
+                                from += more_read;
+                                out += more_written;
+                            }
+                        } else {
+                            let escape = Escape(input.get(read + at + 1..).unwrap_or_default());
+                            if let Some(len) = escape.soft_break() {
+                                from += 1 + len;
+                            } else if strict {
+                                return Err(escape.body_error(read + at + 1, input.len()));
+                            } else {
+                                room.put(out, [b'=', *high]);
+                                out += 1 + usize::from(*high != b'\r');
+                                from += 2;
+                            }
+                        }
+                        raw = read + from;
+                    }
+                    [byte, b'\n', ..] | [byte, b'\r', b'\n', ..]
+                        if at < BLOCK
+                            && byte.is_blank()
+                            && Self::text_ends_at(input, raw, read + at) =>
+                    {
+                        from += 1;
+                        raw = read + from;
+                    }
+                    [byte, rest @ ..] if at < BLOCK => {
+                        if byte.is_blank() {
+                            room.put(out, [*byte]);
+                            out += 1;
+                        }
+                        from += 1;
+                        if matches!(rest, [b'\n', ..] | [b'\r', b'\n', ..]) {
+                            read += from;
+                            written = written + out - Self::raw_blanks(input, raw, read);
+                            raw = read;
+                            continue 'blocks;
+                        }
+                    }
+                    _ => {}
+                }
+                stops &= u64::MAX.checked_shl(from as u32).unwrap_or(0);
+            }
+            read += from;
+            written += out;
+        }
+        if carried != 0 {
+            read += carried.count_ones() as usize;
+            raw = read;
+        }
+        Ok(Progress {
+            read,
+            written,
+            blanks: Self::raw_blanks(input, raw, read),
+        })
+    }
+
+    #[inline(always)]
+    fn text_ends_at(input: &[u8], from: usize, to: usize) -> bool {
+        from == to
+            || to
+                .checked_sub(1)
+                .and_then(|last| input.get(last))
+                .is_some_and(|&last| !last.is_blank() && last != b'\r')
+    }
+
+    fn raw_blanks(input: &[u8], from: usize, to: usize) -> usize {
+        input
+            .get(from..to)
+            .unwrap_or_default()
+            .iter()
+            .rev()
+            .take_while(|&&byte| byte.is_blank() || byte == b'\r')
+            .filter(|&&byte| byte.is_blank())
+            .count()
+    }
+
+    #[inline(always)]
+    fn copy_segment(window: &Window, from: usize, room: &mut Room, to: usize) {
+        if let Some(bytes) = window.get(from..).and_then(<[u8]>::first_chunk::<BLOCK>) {
+            room.put(to, *bytes);
+        }
+    }
+}
+
 impl Job for Body<'_> {
     type Output = Result<usize, Error>;
 
     #[inline(always)]
     fn run<K: Kernel>(self) -> Self::Output {
         let Body { input, dst, strict } = self;
-        let mut read = 0;
-        let mut written = 0;
-        let mut blanks = 0;
+        let Progress {
+            mut read,
+            mut written,
+            mut blanks,
+        } = match K::BLOCKS {
+            true => Self::blocks::<K>(input, dst, strict)?,
+            false => Progress::default(),
+        };
         loop {
             let src = input.get(read..).unwrap_or_default();
             let run = match dst.get_mut(written..) {

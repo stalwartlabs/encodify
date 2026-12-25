@@ -9,9 +9,9 @@
 use super::{
     super::{
         Wrap,
-        alphabet::{FLAG_VALID, FLAGS_BASE, Tables},
+        alphabet::{FLAG_VALID, FLAGS_BASE, ROWS, Tables},
     },
-    LineShape,
+    COUNT_BLOCK, HALF_BLOCK, LineShape, count_before_stop,
 };
 use core::arch::aarch64::*;
 use std::mem::MaybeUninit;
@@ -534,7 +534,88 @@ unsafe fn copy_line(from: *const u8, to: *mut u8, width: usize) {
     }
 }
 
+#[inline(always)]
+fn count_masks(columns: uint8x16_t, rows: uint8x16_t, half: &[u8; HALF_BLOCK]) -> (u64, u64) {
+    // SAFETY: `half` is the 32 bytes that the two loads read.
+    unsafe {
+        let bits = vreinterpretq_u8_u64(vdupq_n_u64(0x8040_2010_0804_0201));
+        let uint8x16x2_t(low, high) = vld1q_u8_x2(half.as_ptr());
+        let stops = |chars| {
+            let column = vqtbl1q_u8(columns, vandq_u8(chars, vdupq_n_u8(0x0f)));
+            let row = vqtbl1q_u8(rows, vshrq_n_u8::<4>(chars));
+            vbicq_u8(bits, vtstq_u8(column, row))
+        };
+        let spaces = |chars| vandq_u8(vcleq_u8(chars, vdupq_n_u8(b' ')), bits);
+        let stops = vpaddq_u8(stops(low), stops(high));
+        let pairs = vpaddq_u8(stops, vpaddq_u8(spaces(low), spaces(high)));
+        let masks = vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpaddq_u8(pairs, pairs)));
+        (masks & u64::from(u32::MAX), masks >> u32::BITS)
+    }
+}
+
 impl Tables {
+    pub(super) fn count_symbols_neon(&self, src: &[u8]) -> (usize, usize) {
+        const LANES: usize = 16;
+        const GROUP: usize = u8::MAX as usize / (COUNT_BLOCK / LANES);
+        let mut read = 0;
+        let mut symbols = 0;
+        // SAFETY: the tables and every `chunk` are 16 bytes, as much as each load reads. NEON is
+        // guaranteed by the `encodify_neon` cfg.
+        unsafe {
+            let columns = vld1q_u8(self.columns.as_ptr());
+            let rows = vld1q_u8(ROWS.as_ptr());
+            for group in src.as_chunks::<COUNT_BLOCK>().0.chunks(GROUP) {
+                let mut spaces = vdupq_n_u8(0);
+                let mut blocks = 0;
+                for block in group {
+                    let mut known = vdupq_n_u8(u8::MAX);
+                    let mut found = spaces;
+                    for chunk in block.as_chunks::<LANES>().0 {
+                        let chars = vld1q_u8(chunk.as_ptr());
+                        let column = vqtbl1q_u8(columns, vandq_u8(chars, vdupq_n_u8(0x0f)));
+                        let row = vqtbl1q_u8(rows, vshrq_n_u8::<4>(chars));
+                        known = vminq_u8(known, vandq_u8(column, row));
+                        found = vsubq_u8(found, vcleq_u8(chars, vdupq_n_u8(b' ')));
+                    }
+                    if vminvq_u8(known) == 0 {
+                        break;
+                    }
+                    spaces = found;
+                    blocks += 1;
+                }
+                read += blocks * COUNT_BLOCK;
+                symbols += blocks * COUNT_BLOCK - vaddlvq_u8(spaces) as usize;
+                if blocks < group.len() {
+                    break;
+                }
+            }
+            let rest = src.get(read..).unwrap_or_default();
+            let rest = rest.get(..COUNT_BLOCK).unwrap_or(rest);
+            if rest.is_empty() {
+                return (read, symbols);
+            }
+            let (stops, spaces) = match (rest.first_chunk(), rest.last_chunk()) {
+                (Some(first), Some(last)) => {
+                    let shift = rest.len() - HALF_BLOCK;
+                    let (stops, spaces) = count_masks(columns, rows, first);
+                    let (last_stops, last_spaces) = count_masks(columns, rows, last);
+                    (stops | last_stops << shift, spaces | last_spaces << shift)
+                }
+                _ => {
+                    let Some(last) = src.last_chunk() else {
+                        let (known, found) = self.count_bytes(rest);
+                        return (read + known, symbols + found);
+                    };
+                    let shift = HALF_BLOCK - rest.len();
+                    let (stops, spaces) = count_masks(columns, rows, last);
+                    (stops >> shift, spaces >> shift)
+                }
+            };
+            let (known, found) = count_before_stop(rest.len(), stops, spaces);
+            (read + known, symbols + found)
+        }
+    }
+
     #[inline(always)]
     pub(super) fn decode_quads_neon(
         &self,

@@ -64,6 +64,7 @@ pub struct EncodedWord<'x> {
 const MAX_WORD: usize = 998;
 const TERMINATOR: &[u8] = b"?=";
 const ESC: u8 = 0x1b;
+const ISO_2022: &[u8] = b"2022";
 
 impl<'x> EncodedWord<'x> {
     /// Parses the encoded word at the start of `input`. Returns the word and
@@ -303,6 +304,10 @@ impl<'x, 'o, F: FnMut(&[u8], &[u8], &mut String)> TextDecoder<'x, 'o, F> {
             [kept @ .., ESC, b'(', _],
             [ESC, b'(', ..] | [ESC, b'$', b'@' | b'A' | b'B' | b'(', ..],
         )) = self.pending.split_at_checked(joint)
+            && word
+                .charset
+                .windows(ISO_2022.len())
+                .any(|part| part == ISO_2022)
         {
             self.pending.drain(kept.len()..joint);
         }
@@ -565,6 +570,11 @@ mod tests {
             (
                 b"=?iso-2022-jp?q?=1B$B$=22=1B(B?= =?utf-8?q?=1B$B?=",
                 "\x1b$B$\"\x1b(B\x1b$B",
+            ),
+            (b"=?utf-8?q?a=1B(B?= =?utf-8?q?=1B(B?=", "a\x1b(B\x1b(B"),
+            (
+                b"=?csISO2022JP?q?a=1B(B?= =?csISO2022JP?q?=1B(B?=",
+                "a\x1b(B",
             ),
         ] {
             assert_eq!(

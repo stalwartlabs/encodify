@@ -6,6 +6,7 @@
 
 #![allow(unsafe_code)]
 
+pub(crate) mod block;
 #[cfg(encodify_neon)]
 pub(crate) mod neon;
 pub(crate) mod scalar;
@@ -14,6 +15,7 @@ pub(crate) mod x86;
 
 use super::tables::WordClass;
 use crate::hex::EscapeTable;
+use block::{BLOCK, BodyMasks, BodyPlan, Room, Window};
 use std::mem::MaybeUninit;
 
 #[cfg(encodify_simd)]
@@ -25,6 +27,25 @@ pub(crate) trait Kernel {
     const GRANULE: usize;
     const LANE_BITS: u32;
     const LANE_FLAGS: u64;
+    const BLOCKS: bool;
+    const DENSE: u32;
+    const COMPACTS: bool = Self::DENSE <= u64::BITS;
+    const RUNS: bool;
+
+    fn body_masks(block: &[u8; BLOCK]) -> BodyMasks;
+
+    #[inline(always)]
+    fn body_stops(bytes: &[u8; BLOCK + 1]) -> u64 {
+        let &[ref block @ .., next] = bytes;
+        BodyPlan::new(Self::body_masks(block), [next, 0]).stops
+    }
+
+    fn unescape(window: &Window, keep: u64, room: &mut Room) -> Option<usize>;
+
+    #[inline(always)]
+    fn decode_run(window: &Window, room: &mut Room) -> (usize, usize) {
+        Self::decode_escapes(window, room)
+    }
 
     fn copy_text(src: &[u8], dst: &mut [MaybeUninit<u8>]) -> usize;
 

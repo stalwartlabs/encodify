@@ -6,13 +6,13 @@
 
 #![no_main]
 
-use libfuzzer_sys::fuzz_target;
 use encodify::{
     Error, Fold,
     base32::{self, Base32},
     base64::{self, Base64, LineEnding, Padding},
     hex, pem, qp, rfc2047, utf7,
 };
+use libfuzzer_sys::fuzz_target;
 use std::{borrow::Cow, cell::RefCell};
 
 thread_local! {
@@ -440,7 +440,18 @@ impl QpCase<'_> {
         }
     }
 
+    fn decode_body(input: &[u8]) {
+        let (expected, malformed) = body_model(input);
+        assert_eq!(qp::BODY.decode(input).as_deref(), Ok(&*expected));
+        assert_eq!(qp::BODY.decoded_len(input), Ok(expected.len()));
+        let mut exact = vec![0; expected.len()];
+        assert_eq!(qp::BODY.decode_slice(input, &mut exact), Ok(expected.len()));
+        assert_eq!(exact, expected);
+        assert_eq!(qp::BODY.strict().decode(input).is_err(), malformed);
+    }
+
     fn decode_scans(input: &[u8]) {
+        Self::decode_body(input);
         for engine in QP_ENGINES
             .into_iter()
             .flat_map(|engine| [engine, engine.strict()])
@@ -471,6 +482,61 @@ impl QpCase<'_> {
             }
         }
     }
+}
+
+fn body_model(input: &[u8]) -> (Vec<u8>, bool) {
+    let is_blank = |byte: &u8| matches!(byte, b' ' | b'\t');
+    let trim = |out: &mut Vec<u8>, fixed: usize| {
+        while out.len() > fixed && out.last().is_some_and(is_blank) {
+            out.pop();
+        }
+    };
+    let mut out = Vec::with_capacity(input.len());
+    let mut fixed = 0;
+    let mut malformed = false;
+    let mut rest = input;
+    while let Some((&byte, tail)) = rest.split_first() {
+        rest = tail;
+        match byte {
+            b'\n' => {
+                trim(&mut out, fixed);
+                out.push(b'\n');
+                fixed = out.len();
+            }
+            b'\r' => {
+                if let Some(after) = tail.strip_prefix(b"\n") {
+                    trim(&mut out, fixed);
+                    out.extend_from_slice(b"\r\n");
+                    fixed = out.len();
+                    rest = after;
+                }
+            }
+            b'=' => {
+                let digit = |at: usize| (*tail.get(at)? as char).to_digit(16);
+                let after = tail
+                    .iter()
+                    .position(|byte| !is_blank(byte))
+                    .and_then(|blanks| tail.get(blanks..))
+                    .unwrap_or_default();
+                if let (Some(high), Some(low)) = (digit(0), digit(1)) {
+                    out.push((high << 4 | low) as u8);
+                    rest = tail.get(2..).unwrap_or_default();
+                } else if let [] | [b'\n', ..] | [b'\r', b'\n', ..] = after {
+                    let line_break = after.strip_prefix(b"\r").unwrap_or(after);
+                    rest = line_break.strip_prefix(b"\n").unwrap_or_default();
+                } else {
+                    malformed = true;
+                    out.push(b'=');
+                    out.extend(tail.first().filter(|&&byte| byte != b'\r'));
+                    rest = tail.get(1..).unwrap_or_default();
+                }
+                fixed = out.len();
+            }
+            _ => out.push(byte),
+        }
+    }
+    trim(&mut out, fixed);
+    (out, malformed)
 }
 
 fn normalize_breaks(input: &[u8]) -> Vec<u8> {
